@@ -1,6 +1,10 @@
 {
   "name": "steamos-cec-toolkit-decky",
   "version": "0.1.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Twsts/steamos-cec-toolkit.git"
+  },
   "description": "Decky plugin for SteamOS CEC Toolkit",
   "type": "module",
   "scripts": {
