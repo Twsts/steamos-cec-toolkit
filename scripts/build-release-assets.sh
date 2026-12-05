@@ -25,6 +25,30 @@ require_command() {
 require_command npm
 require_command tar
 require_command zip
+require_command node
+
+node - "$PROJECT_DIR" "${VERSION#v}" <<'NODE'
+const fs = require('fs');
+const path = require('path');
+const [root, version] = process.argv.slice(2);
+const read = name => JSON.parse(fs.readFileSync(path.join(root, 'decky', name), 'utf8'));
+const plugin = read('plugin.json');
+const pkg = read('package.json');
+const lock = read('package-lock.json');
+const versions = {
+  'VERSION': fs.readFileSync(path.join(root, 'VERSION'), 'utf8').trim().replace(/^v/, ''),
+  'plugin.json': plugin.version,
+  'package.json': pkg.version,
+  'package-lock.json': lock.version,
+  'package-lock.json root': lock.packages?.['']?.version,
+};
+for (const [name, found] of Object.entries(versions)) {
+  if (found !== version) {
+    console.error(`${name} version ${found ?? '(missing)'} does not match ${version}`);
+    process.exitCode = 1;
+  }
+}
+NODE
 
 echo "Building SteamOS CEC Toolkit release assets for $VERSION"
 

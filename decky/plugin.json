@@ -1,5 +1,6 @@
 {
   "name": "SteamOS CEC Toolkit",
+  "version": "0.1.28",
   "author": "SteamOS CEC Toolkit contributors",
   "api_version": 1,
   "flags": [],
