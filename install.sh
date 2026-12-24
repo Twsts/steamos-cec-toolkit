@@ -4,6 +4,14 @@ set -euo pipefail
 PROJECT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 CONFIG_FILE="${STEAMOS_CEC_CONFIG:-/etc/steamos-cec-toolkit.conf}"
 INSTALL_USER="$(id -un)"
+INSTALL_UID="$(id -u)"
+# shellcheck source=lib/platform.sh
+source "$PROJECT_DIR/lib/platform.sh"
+if cec_is_steamos; then
+  EXTERNAL_VOLUME_SOCKET="/run/user/$INSTALL_UID/cec-audio-control/org.pipewire.ExternalVolume"
+else
+  EXTERNAL_VOLUME_SOCKET="/run/user/$INSTALL_UID/steamos-cec-toolkit/org.pipewire.ExternalVolume"
+fi
 
 enable_external_volume=1
 enable_steam_button=0
@@ -83,6 +91,11 @@ systemctl_user_timeout() {
 verify_atomic_update_persistence() {
   local holo_sync="/usr/lib/holo/holo-sync-var"
 
+  if ! cec_is_steamos; then
+    echo "SteamOS atomic-update verification skipped: not running on SteamOS."
+    return 0
+  fi
+
   if [[ ! -x "$holo_sync" ]]; then
     echo "SteamOS atomic-update verification skipped: $holo_sync is not available."
     return 0
@@ -103,8 +116,27 @@ require_command systemctl
 require_command python3
 
 if [[ "$enable_external_volume" -eq 1 ]]; then
-  require_command cec-ctl
-  require_command varlinkctl
+  if ! command -v cec-ctl >/dev/null 2>&1; then
+    echo "missing required command: cec-ctl" >&2
+    if hint="$(cec_v4l_utils_install_hint)"; then
+      echo "Install v4l-utils first, e.g.: sudo $hint" >&2
+    fi
+    exit 1
+  fi
+  if cec_is_steamos; then
+    require_command varlinkctl
+  elif ! command -v varlinkctl >/dev/null 2>&1; then
+    echo "warning: varlinkctl is not installed; ExternalVolume status checks will be limited." >&2
+  fi
+elif ! cec_is_steamos && ! command -v cec-ctl >/dev/null 2>&1; then
+  echo "warning: cec-ctl is not installed; CEC actions and raw monitoring will not work." >&2
+  if hint="$(cec_v4l_utils_install_hint)"; then
+    echo "Install v4l-utils with: sudo $hint" >&2
+  fi
+fi
+
+if ! command -v setfacl >/dev/null 2>&1; then
+  echo "warning: setfacl is not installed; CEC device permissions will fall back to group ownership." >&2
 fi
 
 if [[ ! -f "$CONFIG_FILE" ]]; then
@@ -136,6 +168,8 @@ fi
 install -d "$HOME/.local/bin"
 install -d "$HOME/.local/share/steamos-cec-toolkit"
 install -m 0644 "$PROJECT_DIR/VERSION" "$HOME/.local/share/steamos-cec-toolkit/VERSION"
+install -m 0644 "$PROJECT_DIR/lib/steamos_cec_monitor.py" \
+  "$HOME/.local/share/steamos-cec-toolkit/steamos_cec_monitor.py"
 install -m 0755 "$PROJECT_DIR/bin/steamos-cec-volume" "$HOME/.local/bin/steamos-cec-volume"
 install -m 0755 "$PROJECT_DIR/bin/steamos-cec-toolkitctl" "$HOME/.local/bin/steamos-cec-toolkitctl"
 install -m 0755 "$PROJECT_DIR/bin/steamos-cec-external-volume" "$HOME/.local/bin/steamos-cec-external-volume"
@@ -182,6 +216,10 @@ sudo install -m 0755 "$PROJECT_DIR/bin/steamos-cec-usb-wake-apply" \
   /var/lib/steamos-cec-toolkit/steamos-cec-usb-wake-apply
 sudo install -m 0755 "$PROJECT_DIR/bin/steamos-cec-usb-wake-control" \
   /var/lib/steamos-cec-toolkit/steamos-cec-usb-wake-control
+if ! cec_is_steamos; then
+  sudo install -m 0755 "$PROJECT_DIR/bin/steamos-cec-adapter-config" \
+    /var/lib/steamos-cec-toolkit/steamos-cec-adapter-config
+fi
 
 echo "Installing systemd units and udev rules"
 sudo install -D -m 0644 "$PROJECT_DIR/systemd/system/steamos-cec-before-sleep.service" \
@@ -194,8 +232,16 @@ sudo install -D -m 0644 "$PROJECT_DIR/systemd/system/steamos-cec-resume-wake.ser
   /etc/systemd/system/steamos-cec-resume-wake.service
 sudo install -D -m 0644 "$PROJECT_DIR/udev/70-steamos-cec-toolkit.rules" \
   /etc/udev/rules.d/70-steamos-cec-toolkit.rules
-sudo install -D -m 0644 "$PROJECT_DIR/config/atomic-update-steamos-cec-toolkit.conf" \
-  /etc/atomic-update.conf.d/steamos-cec-toolkit.conf
+if cec_is_steamos; then
+  sudo install -D -m 0644 "$PROJECT_DIR/config/atomic-update-steamos-cec-toolkit.conf" \
+    /etc/atomic-update.conf.d/steamos-cec-toolkit.conf
+else
+  echo "Skipping SteamOS atomic-update configuration (only used on SteamOS)."
+  sudo install -D -m 0644 "$PROJECT_DIR/systemd/system/steamos-cec-adapter-config.service" \
+    /etc/systemd/system/steamos-cec-adapter-config.service
+  sudo install -D -m 0644 "$PROJECT_DIR/udev/99-steamos-cec-adapter-config.rules" \
+    /etc/udev/rules.d/99-steamos-cec-adapter-config.rules
+fi
 
 echo "Configuring sudo permissions"
 sudoers_tmp="$(mktemp)"
@@ -211,13 +257,22 @@ rm -f "$sudoers_tmp"
 
 if [[ "$enable_external_volume" -eq 1 ]]; then
   echo "Configuring CEC volume buttons"
-  install -d "$HOME/.config/systemd/user/cec-audio-control.service.d"
-  install -m 0644 "$PROJECT_DIR/systemd/user/cec-audio-control.service.d/override.conf" \
-    "$HOME/.config/systemd/user/cec-audio-control.service.d/override.conf"
+  if cec_is_steamos; then
+    install -d "$HOME/.config/systemd/user/cec-audio-control.service.d"
+    install -m 0644 "$PROJECT_DIR/systemd/user/cec-audio-control.service.d/override.conf" \
+      "$HOME/.config/systemd/user/cec-audio-control.service.d/override.conf"
+  else
+    install -d "$HOME/.config/systemd/user"
+    install -m 0644 "$PROJECT_DIR/systemd/user/steamos-cec-external-volume.socket" \
+      "$HOME/.config/systemd/user/steamos-cec-external-volume.socket"
+    install -m 0644 "$PROJECT_DIR/systemd/user/steamos-cec-external-volume.service" \
+      "$HOME/.config/systemd/user/steamos-cec-external-volume.service"
+  fi
 
   install -d "$HOME/.config/wireplumber/wireplumber.conf.d"
   sed \
     -e "s|@HDMI_ALSA_CARD_NAME@|$HDMI_ALSA_CARD_NAME|g" \
+    -e "s|@EXTERNAL_VOLUME_SOCKET@|$EXTERNAL_VOLUME_SOCKET|g" \
     "$PROJECT_DIR/wireplumber/99-steamos-cec-external-volume.conf.in" \
     > "$HOME/.config/wireplumber/wireplumber.conf.d/99-steamos-cec-external-volume.conf"
 fi
@@ -239,7 +294,11 @@ install -m 0644 "$PROJECT_DIR/systemd/user/steamos-cec-gamescope-recovery.servic
 
 if [[ "$enable_tv_standby" -eq 1 || "$enable_input_away_suspend" -eq 1 || "$enable_gamescope_recovery" -eq 1 ]]; then
   if ! python3 -c 'import dbus_next' >/dev/null 2>&1; then
-    echo "warning: python module dbus_next is missing; CEC monitor services may fail" >&2
+    if cec_is_steamos; then
+      echo "warning: python module dbus_next is missing; CEC monitor services may fail" >&2
+    else
+      echo "warning: python module dbus_next is missing; CEC monitor services will fall back to raw cec-ctl monitoring" >&2
+    fi
   fi
 fi
 
@@ -250,7 +309,23 @@ sudo systemctl daemon-reload
 sudo udevadm control --reload-rules || true
 sudo /var/lib/steamos-cec-toolkit/steamos-cec-permissions-apply || true
 sudo systemctl enable --now steamos-cec-permissions.service
-systemctl --user restart cecd.service 2>/dev/null || true
+if ! cec_is_steamos; then
+  sudo systemctl enable steamos-cec-adapter-config.service
+  if [[ "$restart_services" -eq 1 ]]; then
+    sudo systemctl restart steamos-cec-adapter-config.service || \
+      echo "warning: steamos-cec-adapter-config.service failed to start; inspect with journalctl -u steamos-cec-adapter-config." >&2
+  fi
+  if [[ "$enable_external_volume" -eq 1 ]]; then
+    systemctl --user enable steamos-cec-external-volume.socket 2>/dev/null || true
+  fi
+fi
+if cec_is_steamos; then
+  systemctl --user restart cecd.service 2>/dev/null || true
+elif cec_optional_user_service_available cecd.service; then
+  systemctl --user restart cecd.service 2>/dev/null || true
+else
+  echo "warning: optional cecd.service is unavailable; raw cec-ctl fallbacks will be used." >&2
+fi
 
 echo "Applying selected feature services"
 if [[ "$enable_steam_button" -eq 1 ]]; then
@@ -272,7 +347,11 @@ if [[ "$enable_input_away_suspend" -eq 1 ]]; then
   systemctl --user enable --now steamos-cec-input-away-suspend.service
 fi
 if [[ "$enable_gamescope_recovery" -eq 1 ]]; then
-  systemctl --user enable --now steamos-cec-gamescope-recovery.service
+  if cec_is_steamos || command -v gamescope >/dev/null 2>&1 || cec_optional_user_service_available gamescope-session.target; then
+    systemctl --user enable --now steamos-cec-gamescope-recovery.service
+  else
+    echo "warning: gamescope was not detected; leaving steamos-cec-gamescope-recovery.service disabled." >&2
+  fi
 fi
 if [[ "$enable_before_sleep" -eq 1 ]]; then
   sudo /var/lib/steamos-cec-toolkit/steamos-cec-power-standby-control on
@@ -287,8 +366,13 @@ fi
 if [[ "$restart_services" -eq 1 ]]; then
   if [[ "$enable_external_volume" -eq 1 ]]; then
     echo "Restarting CEC audio socket"
-    systemctl --user stop cec-audio-control.service 2>/dev/null || true
-    systemctl --user start cec-audio-control.socket 2>/dev/null || true
+    if cec_is_steamos; then
+      systemctl --user stop cec-audio-control.service 2>/dev/null || true
+      systemctl --user start cec-audio-control.socket 2>/dev/null || true
+    else
+      systemctl --user stop steamos-cec-external-volume.service 2>/dev/null || true
+      systemctl --user start steamos-cec-external-volume.socket 2>/dev/null || true
+    fi
     echo "Restarting WirePlumber audio session"
     if ! systemctl_user_timeout 20 restart wireplumber.service; then
       echo "warning: WirePlumber restart did not complete. Reboot if SteamOS volume buttons do not update." >&2
@@ -306,5 +390,5 @@ echo "Config: $CONFIG_FILE"
 echo
 echo "Quick checks:"
 echo "  ~/.local/bin/steamos-cec-volume up"
-echo "  varlinkctl call unix:/run/user/1000/cec-audio-control/org.pipewire.ExternalVolume org.pipewire.ExternalVolume.GetCapabilities '{\"device\":\"\"}'"
+echo "  varlinkctl call unix:$EXTERNAL_VOLUME_SOCKET org.pipewire.ExternalVolume.GetCapabilities '{\"device\":\"\"}'"
 echo "  wpctl status"

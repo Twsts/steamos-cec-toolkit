@@ -27,6 +27,13 @@ require_command tar
 require_command zip
 require_command node
 
+bash -n "$PROJECT_DIR/lib/platform.sh"
+bash -n "$PROJECT_DIR/bin/steamos-cec-adapter-config"
+bash -n "$PROJECT_DIR/install.sh"
+bash -n "$PROJECT_DIR/uninstall.sh"
+bash -n "$PROJECT_DIR/scripts/easy-install.sh"
+bash -n "$PROJECT_DIR/config/steamos-cec-toolkit.conf.example"
+
 node - "$PROJECT_DIR" "${VERSION#v}" <<'NODE'
 const fs = require('fs');
 const path = require('path');
@@ -93,6 +100,22 @@ tar \
   -C "$PROJECT_DIR/.." \
   -czf "$RELEASE_DIR/steamos-cec-toolkit.tar.gz" \
   steamos-cec-toolkit
+
+tar_contents="$(tar -tzf "$RELEASE_DIR/steamos-cec-toolkit.tar.gz")"
+for required in \
+  steamos-cec-toolkit/lib/platform.sh \
+  steamos-cec-toolkit/lib/steamos_cec_monitor.py \
+  steamos-cec-toolkit/bin/steamos-cec-adapter-config \
+  steamos-cec-toolkit/systemd/system/steamos-cec-adapter-config.service \
+  steamos-cec-toolkit/systemd/user/steamos-cec-external-volume.socket \
+  steamos-cec-toolkit/systemd/user/steamos-cec-external-volume.service \
+  steamos-cec-toolkit/udev/99-steamos-cec-adapter-config.rules
+do
+  if ! grep -qx "$required" <<< "$tar_contents"; then
+    echo "release tarball is missing required file: $required" >&2
+    exit 1
+  fi
+done
 
 sed \
   -e "s|^RELEASE_BASE_URL=.*|RELEASE_BASE_URL=\"\${RELEASE_BASE_URL:-https://github.com/Twsts/steamos-cec-toolkit/releases/download/$VERSION}\"|" \

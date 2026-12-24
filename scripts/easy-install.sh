@@ -15,7 +15,7 @@ usage() {
 Usage: steamos-cec-toolkit-installer.sh [options]
 
 Options:
-  --verify    Run SteamOS atomic-update persistence verification when supported
+  --verify    Run SteamOS atomic-update persistence verification when supported (SteamOS only)
   -h, --help  Show this help
 USAGE
 }
@@ -94,7 +94,7 @@ require_command() {
 }
 
 if [[ "$(id -u)" -eq 0 ]]; then
-  echo "Run this installer as the SteamOS desktop user, usually 'deck', not as root." >&2
+  echo "Run this installer as the desktop user, usually 'deck' on SteamOS, not as root." >&2
   exit 1
 fi
 
