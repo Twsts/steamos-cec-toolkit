@@ -31,7 +31,8 @@ if [[ -r "$CONFIG_FILE" ]]; then
 fi
 
 STEAMOS_CEC_USER="${STEAMOS_CEC_USER:-deck}"
-USER_CONFIG="/home/$STEAMOS_CEC_USER/.config/steamos-cec-toolkit/config.conf"
+CEC_USER_HOME="$(getent passwd "$STEAMOS_CEC_USER" 2>/dev/null | cut -d: -f6 || true)"
+USER_CONFIG="${CEC_USER_HOME:-/home/$STEAMOS_CEC_USER}/.config/steamos-cec-toolkit/config.conf"
 load_user_config "$USER_CONFIG"
 
 CEC_DEVICE="${CEC_DEVICE:-/dev/cec0}"

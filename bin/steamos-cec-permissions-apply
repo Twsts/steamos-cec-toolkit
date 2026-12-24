@@ -51,7 +51,9 @@ apply_one() {
   if command -v setfacl >/dev/null 2>&1; then
     setfacl -m "u:${STEAMOS_CEC_USER}:rw" "$device"
   else
-    chgrp "$STEAMOS_CEC_USER" "$device"
+    local user_group
+    user_group="$(id -gn "$STEAMOS_CEC_USER" 2>/dev/null || printf '%s' "$STEAMOS_CEC_USER")"
+    chgrp "$user_group" "$device"
     chmod g+rw "$device"
   fi
 }

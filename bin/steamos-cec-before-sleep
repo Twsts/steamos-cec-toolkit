@@ -36,7 +36,8 @@ fi
 
 STEAMOS_CEC_USER="${STEAMOS_CEC_USER:-deck}"
 STEAMOS_CEC_UID="$(id -u "$STEAMOS_CEC_USER")"
-USER_CONFIG="/home/$STEAMOS_CEC_USER/.config/steamos-cec-toolkit/config.conf"
+CEC_USER_HOME="$(getent passwd "$STEAMOS_CEC_USER" 2>/dev/null | cut -d: -f6 || true)"
+USER_CONFIG="${CEC_USER_HOME:-/home/$STEAMOS_CEC_USER}/.config/steamos-cec-toolkit/config.conf"
 load_user_config "$USER_CONFIG"
 
 CEC_DEVICE="${CEC_DEVICE:-/dev/cec0}"
@@ -103,17 +104,25 @@ physical_address_payload() {
 
 send_inactive_source() {
   local source="$1"
+  local physical="$CEC_PHYSICAL_ADDRESS"
   local payload
 
-  if [[ -z "$CEC_PHYSICAL_ADDRESS" ]]; then
+  if [[ -z "$physical" ]]; then
+    physical="$(/usr/bin/cec-ctl -d "$CEC_DEVICE" -s --physical-address 2>/dev/null | tr -d '[:space:]' || true)"
+    if [[ ! "$physical" =~ ^[0-9a-fA-F]\.[0-9a-fA-F]\.[0-9a-fA-F]\.[0-9a-fA-F]$ || "${physical,,}" == "f.f.f.f" ]]; then
+      physical=""
+    fi
+  fi
+
+  if [[ -z "$physical" ]]; then
     echo "steamos-cec: CEC_PHYSICAL_ADDRESS is not configured; skipping inactive source"
     return 0
   fi
 
   /usr/bin/cec-ctl -d "$CEC_DEVICE" -s --to "$TV_LOGICAL_ADDRESS" \
-    --inactive-source phys-addr="$CEC_PHYSICAL_ADDRESS" || true
+    --inactive-source phys-addr="$physical" || true
 
-  if payload="$(physical_address_payload)"; then
+  if payload="$(CEC_PHYSICAL_ADDRESS="$physical" physical_address_payload)"; then
     sleep 0.5
     /usr/bin/cec-ctl -d "$CEC_DEVICE" -s --raw-msg \
       -f "$source" -t "$TV_LOGICAL_ADDRESS" \
