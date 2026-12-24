@@ -118,3 +118,38 @@ The before-sleep service defaults to sending HDMI-CEC Standby. If
 `CEC_SLEEP_TV_ACTION=inactive-source` is configured, it sends Inactive Source
 to the TV instead. That mode is intended for TVs that treat CEC Standby as a
 hard shutdown and cold-boot on the next wake.
+
+## Non-SteamOS Systems
+
+Platform detection lives in `lib/platform.sh` and checks `ID=steamos` only
+(never `ID_LIKE`, because SteamOS sets `ID_LIKE=arch`). Unknown distributions
+take the generic path. Helpers prefer runtime capability detection (`cecd` bus
+name / `cecd.service`) over distro checks.
+
+- **ExternalVolume**: Generic systems install
+  `steamos-cec-external-volume.socket` and `steamos-cec-external-volume.service`
+  using systemd socket activation (fd 3) at
+  `%t/steamos-cec-toolkit/org.pipewire.ExternalVolume`, leaving SteamOS's
+  `cec-audio-control.{socket,service}` untouched.
+- **Adapter configuration**: Generic systems install
+  `bin/steamos-cec-adapter-config`, `steamos-cec-adapter-config.service`, and
+  `99-steamos-cec-adapter-config.rules`. It reads the configured device and
+  `CEC_OSD_NAME` (default `Linux`, max 14 characters), skips work if `cecd` is
+  running, configures kernel-managed adapters once and exits, and runs
+  `cec-ctl --phys-addr-from-edid-poll` only when the adapter advertises
+  `Physical Address` in its `Capabilities:` block.
+- **Raw monitoring fallback**: `lib/steamos_cec_monitor.py` provides backend
+  selection and a shared stateful parser for
+  `cec-ctl --monitor-all --show-raw --wall-clock` via
+  `steamos-cec-debug-monitor continuous`. If `cecd` is present or activatable
+  and `dbus_next` is available, monitors stay strictly on D-Bus (exiting on
+  failure so systemd restarts them) rather than falling back to raw mode. The
+  monitor runs as root through the existing sudoers rule and stops when its
+  caller closes stdin.
+- **Transmitting without `cecd`**: `cec-ctl --raw-msg` needs root; for a normal
+  user it sends nothing and still exits 0. Without `cecd`, the user-level
+  helpers send regular messages from the adapter's own logical address and check
+  the reported transmit status instead of the exit code.
+- **User paths**: Helpers resolve the configured user's home via `getent` /
+  `pwd` and runtime dir via the user's UID rather than assuming `/home/$USER`
+  or UID `1000`.
