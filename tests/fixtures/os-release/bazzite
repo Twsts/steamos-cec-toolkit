@@ -1,0 +1,5 @@
+NAME="Bazzite"
+PRETTY_NAME="Bazzite 41 (FROM Fedora Silverblue)"
+ID=bazzite
+ID_LIKE="fedora"
+OSTREE_VERSION=41.20250101.0
