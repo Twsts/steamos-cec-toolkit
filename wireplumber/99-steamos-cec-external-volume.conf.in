@@ -16,7 +16,7 @@ monitor.alsa.rules = [
         device.description = "HDMI / DisplayPort"
         api.acp.disable-pro-audio = true
         device.routes.default-sink-volume = 1.0
-        api.alsa.external-volume-control = "unix:/run/user/1000/cec-audio-control/org.pipewire.ExternalVolume"
+        api.alsa.external-volume-control = "unix:@EXTERNAL_VOLUME_SOCKET@"
         steamos.supports-hdmi-cec = true
       }
     }

@@ -1,0 +1,2 @@
+# Configure the HDMI-CEC adapter when added on systems without Valve's cecd.
+SUBSYSTEM=="cec", KERNEL=="cec[0-9]*", ACTION=="add", TAG+="systemd", ENV{SYSTEMD_WANTS}="steamos-cec-adapter-config.service"

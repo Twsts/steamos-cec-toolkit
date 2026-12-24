@@ -113,3 +113,7 @@ GAMESCOPE_RECOVER_ON_TV_POWER_ON=1
 GAMESCOPE_RECOVER_ON_CEC_ACTIVATION=1
 GAMESCOPE_TV_POWER_POLL_SECONDS=3
 GAMESCOPE_TV_POWER_TIMEOUT_SECONDS=2
+
+# Adapter OSD name (max 14 characters) used by steamos-cec-adapter-config on
+# distributions without Valve's cecd.
+#CEC_OSD_NAME=Linux

@@ -1,0 +1,233 @@
+#!/usr/bin/env bash
+# Root helper: configure the HDMI-CEC adapter (physical address from EDID when
+# the kernel does not manage it, plus a playback logical address and OSD name)
+# on distributions without Valve's cecd. Installed only on generic systems.
+set -euo pipefail
+
+read_user_config() {
+  local file="$1" line key value
+  [[ -r "$file" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
+    key="${line%%=*}"
+    value="${line#*=}"
+    key="${key%"${key##*[![:space:]]}"}"
+    value="${value#"${value%%[![:space:]]*}"}"
+    value="${value%"${value##*[![:space:]]}"}"
+    if [[ "$value" == \"*\" && "$value" == *\" && ${#value} -ge 2 ]]; then
+      value="${value:1:${#value}-2}"
+    elif [[ "$value" == \'*\' && "$value" == *\' && ${#value} -ge 2 ]]; then
+      value="${value:1:${#value}-2}"
+    fi
+    case "$key" in
+      CEC_DEVICE) CEC_DEVICE="$value" ;;
+      CEC_OSD_NAME) CEC_OSD_NAME="$value" ;;
+      CEC_SIMPLINK_ACK) CEC_SIMPLINK_ACK="$value" ;;
+      CEC_SIMPLINK_VENDOR_ID) CEC_SIMPLINK_VENDOR_ID="$value" ;;
+      GAMESCOPE_CONNECTOR_STATUS) GAMESCOPE_CONNECTOR_STATUS="$value" ;;
+    esac
+  done < "$file"
+}
+
+sanitize_osd_name() {
+  local raw="${1:-}" cleaned
+  cleaned="$(printf '%s' "$raw" | tr -d '\000-\037\177')"
+  cleaned="${cleaned#"${cleaned%%[![:space:]]*}"}"
+  cleaned="${cleaned%"${cleaned##*[![:space:]]}"}"
+  if [[ -z "$cleaned" ]]; then
+    cleaned="Linux"
+  fi
+  printf '%s\n' "${cleaned:0:14}"
+}
+
+adapter_needs_edid() {
+  local info="${1:-}"
+  awk '
+    /^[[:space:]]*Capabilities[[:space:]]*:/ { in_caps = 1; next }
+    in_caps {
+      if ($0 ~ /:/ || $0 ~ /^[[:space:]]*$/) {
+        in_caps = 0
+        next
+      }
+      if ($0 ~ /^[[:space:]]+Physical Address[[:space:]]*$/) {
+        found = 1
+        exit 0
+      }
+    }
+    END { exit(found ? 0 : 1) }
+  ' <<< "$info"
+}
+
+adapter_already_configured() {
+  local info="$1" expected_osd="$2" logical osd
+  logical="$(awk '/^[[:space:]]*Logical Address[[:space:]]*:/ { print $4; exit }' <<< "$info")"
+  [[ "$logical" =~ ^[0-9]+$ && "$logical" -ge 0 && "$logical" -le 14 ]] || return 1
+  osd="$(awk -F: '/^[[:space:]]*OSD Name[[:space:]]*:/ { sub(/^[^:]*:/, ""); gsub(/^[[:space:]]+|[[:space:]]+$/, ""); print; exit }' <<< "$info")"
+  if [[ "$osd" == \'*\' && "$osd" == *\' && ${#osd} -ge 2 ]]; then
+    osd="${osd:1:${#osd}-2}"
+  elif [[ "$osd" == \"*\" && "$osd" == *\" && ${#osd} -ge 2 ]]; then
+    osd="${osd:1:${#osd}-2}"
+  fi
+  [[ "$osd" == "$expected_osd" ]]
+}
+
+find_edid_connector() {
+  local configured_status="${1:-/sys/class/drm/card0-DP-1/status}"
+  local drm_dir="${STEAMOS_CEC_DRM_DIR:-/sys/class/drm}"
+  local status parent_name suffix candidate connector
+  local -a candidates=()
+
+  if [[ -e "$configured_status" ]]; then
+    candidates+=("$configured_status")
+  else
+    parent_name="$(basename -- "$(dirname -- "$configured_status")")"
+    if [[ "$parent_name" =~ ^card[0-9]+-(.+)$ ]]; then
+      suffix="${BASH_REMATCH[1]}"
+      for candidate in "$drm_dir"/card*-"$suffix"/status; do
+        [[ -e "$candidate" ]] && candidates+=("$candidate")
+      done
+    fi
+  fi
+
+  for candidate in \
+    "$drm_dir"/card*-DP-*/status \
+    "$drm_dir"/card*-dp-*/status \
+    "$drm_dir"/card*-HDMI-*/status
+  do
+    [[ -e "$candidate" ]] && candidates+=("$candidate")
+  done
+
+  for status in "${candidates[@]}"; do
+    connector="${status%/status}"
+    [[ -r "$connector/edid" ]] || continue
+    if [[ "$(cat "$status" 2>/dev/null || true)" == "connected" ]]; then
+      printf '%s\n' "$connector"
+      return 0
+    fi
+  done
+  return 1
+}
+
+cecd_running() {
+  if command -v pgrep >/dev/null 2>&1 && pgrep -x cecd >/dev/null 2>&1; then
+    return 0
+  fi
+  local user="$1" uid="$2"
+  if [[ -n "$uid" && -S "/run/user/$uid/bus" ]] && command -v runuser >/dev/null 2>&1; then
+    if runuser -u "$user" -- env \
+      XDG_RUNTIME_DIR="/run/user/$uid" \
+      DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/$uid/bus" \
+      busctl --user status com.steampowered.CecDaemon1 >/dev/null 2>&1
+    then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+main() {
+  local config_file="${STEAMOS_CEC_CONFIG:-/etc/steamos-cec-toolkit.conf}"
+  if [[ -r "$config_file" ]]; then
+    # shellcheck disable=SC1090
+    source "$config_file"
+  fi
+
+  STEAMOS_CEC_USER="${STEAMOS_CEC_USER:-deck}"
+  local user_home user_config user_uid
+  user_home="$(getent passwd "$STEAMOS_CEC_USER" 2>/dev/null | cut -d: -f6 || true)"
+  user_config="${user_home:-/home/$STEAMOS_CEC_USER}/.config/steamos-cec-toolkit/config.conf"
+  read_user_config "$user_config"
+
+  CEC_DEVICE="${CEC_DEVICE:-/dev/cec0}"
+  CEC_OSD_NAME="$(sanitize_osd_name "${CEC_OSD_NAME:-Linux}")"
+  CEC_SIMPLINK_ACK="${CEC_SIMPLINK_ACK:-0}"
+  CEC_SIMPLINK_VENDOR_ID="${CEC_SIMPLINK_VENDOR_ID:-}"
+  GAMESCOPE_CONNECTOR_STATUS="${GAMESCOPE_CONNECTOR_STATUS:-/sys/class/drm/card0-DP-1/status}"
+  user_uid="$(id -u "$STEAMOS_CEC_USER" 2>/dev/null || printf '')"
+
+  if [[ ! "$CEC_DEVICE" =~ ^/dev/cec[0-9]+$ ]]; then
+    echo "error: refusing non-CEC device path: $CEC_DEVICE" >&2
+    exit 2
+  fi
+
+  if cecd_running "$STEAMOS_CEC_USER" "$user_uid"; then
+    echo "info: cecd is running; leaving CEC adapter configuration to cecd."
+    exit 0
+  fi
+
+  if ! command -v cec-ctl >/dev/null 2>&1; then
+    echo "error: cec-ctl is required to configure the CEC adapter." >&2
+    exit 1
+  fi
+
+  local waited=0
+  while [[ ! -c "$CEC_DEVICE" ]]; do
+    if cecd_running "$STEAMOS_CEC_USER" "$user_uid"; then
+      echo "info: cecd is running; leaving CEC adapter configuration to cecd."
+      exit 0
+    fi
+    if (( waited >= 30 )); then
+      echo "info: no CEC character device at $CEC_DEVICE after ${waited}s; exiting until hotplug."
+      exit 0
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+
+  local info
+  info="$(cec-ctl --device "$CEC_DEVICE" 2>/dev/null || true)"
+
+  local -a cec_args=(--device "$CEC_DEVICE" --skip-info --osd-name "$CEC_OSD_NAME" --playback)
+  if [[ "$CEC_SIMPLINK_ACK" == "1" && -n "$CEC_SIMPLINK_VENDOR_ID" ]]; then
+    cec_args+=(--vendor-id "$CEC_SIMPLINK_VENDOR_ID")
+  fi
+
+  if ! adapter_needs_edid "$info"; then
+    if adapter_already_configured "$info" "$CEC_OSD_NAME"; then
+      echo "info: $CEC_DEVICE already configured with OSD name '$CEC_OSD_NAME'; skipping."
+      exit 0
+    fi
+    if cecd_running "$STEAMOS_CEC_USER" "$user_uid"; then
+      echo "info: cecd is running; leaving CEC adapter configuration to cecd."
+      exit 0
+    fi
+    cec-ctl "${cec_args[@]}" >/dev/null
+    exit 0
+  fi
+
+  local connector=""
+  waited=0
+  while [[ -z "$connector" ]]; do
+    if cecd_running "$STEAMOS_CEC_USER" "$user_uid"; then
+      echo "info: cecd is running; leaving CEC adapter configuration to cecd."
+      exit 0
+    fi
+    if [[ ! -c "$CEC_DEVICE" ]]; then
+      echo "info: $CEC_DEVICE disappeared while waiting for an EDID connector; exiting."
+      exit 0
+    fi
+    connector="$(find_edid_connector "$GAMESCOPE_CONNECTOR_STATUS" || true)"
+    if [[ -n "$connector" ]]; then
+      break
+    fi
+    if (( waited >= 60 )); then
+      echo "warning: no connected EDID-carrying DRM connector found for $CEC_DEVICE after ${waited}s." >&2
+      exit 1
+    fi
+    sleep 2
+    waited=$((waited + 2))
+  done
+
+  if cecd_running "$STEAMOS_CEC_USER" "$user_uid"; then
+    echo "info: cecd is running; leaving CEC adapter configuration to cecd."
+    exit 0
+  fi
+
+  exec cec-ctl "${cec_args[@]}" --phys-addr-from-edid-poll "$connector/edid"
+}
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  main "$@"
+fi

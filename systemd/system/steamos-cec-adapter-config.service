@@ -1,0 +1,14 @@
+[Unit]
+Description=Configure HDMI-CEC adapter on systems without cecd
+After=systemd-udevd.service steamos-cec-permissions.service
+StartLimitIntervalSec=120
+StartLimitBurst=5
+
+[Service]
+Type=simple
+ExecStart=/var/lib/steamos-cec-toolkit/steamos-cec-adapter-config
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
