@@ -31,15 +31,27 @@ if [[ -r "$CONFIG_FILE" ]]; then
 fi
 
 STEAMOS_CEC_USER="${STEAMOS_CEC_USER:-deck}"
-USER_CONFIG="/home/$STEAMOS_CEC_USER/.config/steamos-cec-toolkit/config.conf"
+CEC_USER_HOME="$(getent passwd "$STEAMOS_CEC_USER" 2>/dev/null | cut -d: -f6 || true)"
+USER_CONFIG="${CEC_USER_HOME:-/home/$STEAMOS_CEC_USER}/.config/steamos-cec-toolkit/config.conf"
 load_user_config "$USER_CONFIG"
 
 CEC_DEVICE="${CEC_DEVICE:-/dev/cec0}"
 seconds="${1:-3}"
 
 case "$seconds" in
-  1|2|3|4|5) ;;
-  *) echo "usage: $0 1|2|3|4|5" >&2; exit 2 ;;
+  continuous)
+    # The unprivileged caller cannot signal this root process, so stop as soon
+    # as it closes stdin or exits.
+    exec 3<&0
+    /usr/bin/cec-ctl -d "$CEC_DEVICE" -s --monitor-all --show-raw --wall-clock 3<&- &
+    monitor_pid=$!
+    cat <&3 >/dev/null &
+    stdin_pid=$!
+    trap 'kill "$monitor_pid" "$stdin_pid" 2>/dev/null || true' EXIT
+    wait -n || true
+    ;;
+  1|2|3|4|5)
+    exec /usr/bin/cec-ctl -d "$CEC_DEVICE" -s --monitor-all --monitor-time "$seconds" --show-raw --wall-clock
+    ;;
+  *) echo "usage: $0 1|2|3|4|5|continuous" >&2; exit 2 ;;
 esac
-
-exec /usr/bin/cec-ctl -d "$CEC_DEVICE" -s --monitor-all --monitor-time "$seconds" --show-raw --wall-clock

@@ -6,9 +6,30 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 import time
+from pathlib import Path
 
-from dbus_next.aio import MessageBus
+try:
+    from dbus_next.aio import MessageBus
+except ImportError:
+    MessageBus = None
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+for _candidate in (
+    _SCRIPT_DIR.parent / "lib",
+    _SCRIPT_DIR.parent / "share" / "steamos-cec-toolkit",
+    Path.home() / ".local" / "share" / "steamos-cec-toolkit",
+):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.append(str(_candidate))
+
+from steamos_cec_monitor import (
+    is_tv_standby_frame,
+    raw_monitor_frames,
+    resolve_user_home,
+    select_cec_backend,
+)
 
 
 BUS_NAME = "com.steampowered.CecDaemon1"
@@ -36,9 +57,13 @@ def read_config(path: str = DEFAULT_CONFIG) -> dict[str, str]:
     return config
 
 
-CONFIG = read_config(os.environ.get("STEAMOS_CEC_CONFIG", DEFAULT_CONFIG))
+SYSTEM_CONFIG = read_config(os.environ.get("STEAMOS_CEC_CONFIG", DEFAULT_CONFIG))
+STEAMOS_CEC_USER = SYSTEM_CONFIG.get("STEAMOS_CEC_USER", "deck")
+USER_CONFIG = f"{resolve_user_home(STEAMOS_CEC_USER)}/.config/steamos-cec-toolkit/config.conf"
+CONFIG = {**SYSTEM_CONFIG, **read_config(USER_CONFIG)}
 TV_LOGICAL_ADDRESS = int(CONFIG.get("TV_LOGICAL_ADDRESS", "0"), 0)
 CEC_STANDBY_OPCODE = int(CONFIG.get("CEC_STANDBY_OPCODE", "0x36"), 0)
+CEC_DEVICE = CONFIG.get("CEC_DEVICE", "/dev/cec0")
 
 
 def local_suspend_in_progress() -> bool:
@@ -60,7 +85,7 @@ async def suspend() -> None:
         LOG.warning("Suspend failed: %s", stdout.decode(errors="replace").strip())
 
 
-async def main() -> None:
+async def monitor_cecd() -> None:
     bus = await MessageBus().connect()
     introspection = await bus.introspect(BUS_NAME, DEVICE_PATH)
     proxy = bus.get_proxy_object(BUS_NAME, DEVICE_PATH, introspection)
@@ -82,6 +107,31 @@ async def main() -> None:
     device.on_received_message(received_message)
     LOG.info("Monitoring HDMI-CEC TV standby broadcasts")
     await asyncio.get_running_loop().create_future()
+
+
+async def monitor_raw() -> None:
+    last_standby: float | None = None
+    async for frame, own_la, _ in raw_monitor_frames(CEC_DEVICE, LOG):
+        if not is_tv_standby_frame(frame, TV_LOGICAL_ADDRESS, own_la, CEC_STANDBY_OPCODE):
+            continue
+        if local_suspend_in_progress():
+            LOG.info("Ignoring TV standby caused by local suspend")
+            continue
+        # TVs may send standby both to us and as a broadcast.
+        now = time.monotonic()
+        if last_standby is not None and now - last_standby < 5:
+            continue
+        last_standby = now
+        LOG.info("TV standby received; suspending")
+        asyncio.create_task(suspend())
+
+
+async def main() -> None:
+    backend = await select_cec_backend(MessageBus is not None)
+    if backend == "cecd":
+        await monitor_cecd()
+        return
+    await monitor_raw()
 
 
 if __name__ == "__main__":

@@ -7,11 +7,33 @@ import argparse
 import asyncio
 import logging
 import os
+import re
+import sys
 import time
 from pathlib import Path
 
-from dbus_next import BusType
-from dbus_next.aio import MessageBus
+try:
+    from dbus_next import BusType
+    from dbus_next.aio import MessageBus
+except ImportError:
+    BusType = None
+    MessageBus = None
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+for _candidate in (
+    _SCRIPT_DIR.parent / "lib",
+    _SCRIPT_DIR.parent / "share" / "steamos-cec-toolkit",
+    Path.home() / ".local" / "share" / "steamos-cec-toolkit",
+):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.append(str(_candidate))
+
+from steamos_cec_monitor import (
+    active_source_from_frame,
+    raw_monitor_frames,
+    resolve_user_home,
+    select_cec_backend,
+)
 
 
 BUS_NAME = "com.steampowered.CecDaemon1"
@@ -55,7 +77,7 @@ def read_config(path: str = DEFAULT_CONFIG) -> dict[str, str]:
 
 SYSTEM_CONFIG = read_config(os.environ.get("STEAMOS_CEC_CONFIG", DEFAULT_CONFIG))
 STEAMOS_CEC_USER = SYSTEM_CONFIG.get("STEAMOS_CEC_USER", "deck")
-USER_CONFIG = f"/home/{STEAMOS_CEC_USER}/.config/steamos-cec-toolkit/config.conf"
+USER_CONFIG = f"{resolve_user_home(STEAMOS_CEC_USER)}/.config/steamos-cec-toolkit/config.conf"
 CONFIG = {**SYSTEM_CONFIG, **read_config(USER_CONFIG)}
 REMOTE_PLAY_SUPPRESS_CEC = CONFIG.get("REMOTE_PLAY_SUPPRESS_CEC", "0") in {
     "1",
@@ -83,6 +105,7 @@ CONNECTOR_POLL_SECONDS = float(
     CONFIG.get("GAMESCOPE_CONNECTOR_POLL_SECONDS", str(CONNECTOR_POLL_SECONDS))
 )
 CEC_DEVICE = CONFIG.get("CEC_DEVICE", "/dev/cec0")
+CEC_PHYSICAL_ADDRESS = CONFIG.get("CEC_PHYSICAL_ADDRESS", "")
 TV_LOGICAL_ADDRESS = CONFIG.get("TV_LOGICAL_ADDRESS", "0")
 RECOVER_ON_TV_POWER_ON = CONFIG.get("GAMESCOPE_RECOVER_ON_TV_POWER_ON", "1") not in {
     "0",
@@ -146,6 +169,20 @@ async def command_with_timeout(timeout: float, *args: str) -> tuple[int, str]:
         return 124, "timeout"
 
 
+def resolve_connector_status_path(configured: Path | None = None) -> Path:
+    target = configured if configured is not None else CONNECTOR_STATUS
+    if target.exists():
+        return target
+    if target.name == "status":
+        match = re.match(r"^card\d+-(.+)$", target.parent.name)
+        if match:
+            suffix = match.group(1)
+            for candidate in sorted(target.parent.parent.glob(f"card*-{suffix}/status")):
+                if candidate.exists():
+                    return candidate
+    return target
+
+
 async def recover_gamescope(reason: str, delay: float) -> None:
     await asyncio.sleep(delay)
 
@@ -153,8 +190,9 @@ async def recover_gamescope(reason: str, delay: float) -> None:
         LOG.info("Recovery suppressed while Steam Remote Play is active (%s)", reason)
         return
 
-    if CONNECTOR_STATUS.exists() and CONNECTOR_STATUS.read_text().strip() != "connected":
-        LOG.warning("%s is not connected; skipping Gamescope recovery", CONNECTOR_STATUS)
+    resolved_connector = resolve_connector_status_path()
+    if resolved_connector.exists() and resolved_connector.read_text().strip() != "connected":
+        LOG.warning("%s is not connected; skipping Gamescope recovery", resolved_connector)
         return
 
     returncode, _ = await command(
@@ -201,7 +239,7 @@ def schedule_recovery(state: dict[str, object], reason: str) -> None:
 
 def connector_status() -> str:
     try:
-        return CONNECTOR_STATUS.read_text().strip()
+        return resolve_connector_status_path().read_text().strip()
     except OSError:
         return "unknown"
 
@@ -232,7 +270,7 @@ async def tv_power_status() -> str:
     return parse_power_status(output)
 
 
-async def monitor_cec(state: dict[str, object]) -> None:
+async def monitor_cec_cecd(state: dict[str, object]) -> None:
     bus = await MessageBus().connect()
     introspection = await bus.introspect(BUS_NAME, DEVICE_PATH)
     proxy = bus.get_proxy_object(BUS_NAME, DEVICE_PATH, introspection)
@@ -260,10 +298,36 @@ async def monitor_cec(state: dict[str, object]) -> None:
     await asyncio.get_running_loop().create_future()
 
 
+async def monitor_cec_raw(state: dict[str, object]) -> None:
+    state["active"] = True
+    async for frame, own_la, own_physical in raw_monitor_frames(
+        CEC_DEVICE, LOG, CEC_PHYSICAL_ADDRESS
+    ):
+        active = active_source_from_frame(frame, own_physical, own_la)
+        if active is None or active == state["active"]:
+            continue
+        LOG.info("CEC Active changed: %s -> %s", state["active"], active)
+        state["active"] = active
+        if active:
+            schedule_recovery(state, "CEC source became active")
+
+
+async def monitor_cec(state: dict[str, object]) -> None:
+    backend = await select_cec_backend(MessageBus is not None)
+    if backend == "cecd":
+        await monitor_cec_cecd(state)
+        return
+    await monitor_cec_raw(state)
+
+
 async def monitor_connector(state: dict[str, object]) -> None:
     previous = connector_status()
     state["connector_status"] = previous
-    LOG.info("Monitoring DRM connector %s; initial state=%s", CONNECTOR_STATUS, previous)
+    LOG.info(
+        "Monitoring DRM connector %s; initial state=%s",
+        resolve_connector_status_path(),
+        previous,
+    )
 
     while True:
         await asyncio.sleep(CONNECTOR_POLL_SECONDS)
@@ -334,10 +398,30 @@ async def monitor_cec_activation_marker(state: dict[str, object]) -> None:
         schedule_recovery(state, "CEC activation requested")
 
 
+async def monitor_sleep_clock_fallback(state: dict[str, object]) -> None:
+    LOG.info("Monitoring system resume via clock jump fallback for Gamescope recovery")
+    last_wall = time.time()
+    last_monotonic = time.monotonic()
+    while True:
+        await asyncio.sleep(2.0)
+        wall_now = time.time()
+        monotonic_now = time.monotonic()
+        suspended_for = (wall_now - last_wall) - (monotonic_now - last_monotonic)
+        last_wall = wall_now
+        last_monotonic = monotonic_now
+        if suspended_for >= 10.0:
+            LOG.info("Detected system resume after %.1fs suspend", suspended_for)
+            schedule_recovery(state, "system resumed")
+
+
 async def monitor_sleep(state: dict[str, object]) -> None:
     if not RECOVER_AFTER_RESUME:
         LOG.info("Resume recovery disabled by config")
         await asyncio.get_running_loop().create_future()
+
+    if BusType is None or MessageBus is None:
+        await monitor_sleep_clock_fallback(state)
+        return
 
     try:
         bus = await MessageBus(bus_type=BusType.SYSTEM).connect()
