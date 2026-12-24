@@ -408,6 +408,8 @@ class ToolkitctlTests(unittest.TestCase):
                 # Like the real cec-ctl: --raw-msg as a normal user sends
                 # nothing, yet still exits 0.
                 sent = "" if "--raw-msg" in cmd else tx_output
+                if "15" in cmd:
+                    sent = "\tSequence: 13 Tx Timestamp: 62015.265048s"
                 return {"returncode": 0, "stdout": sent, "ok": True}
 
             tx_output = "\tSequence: 12 Tx Timestamp: 62014.550434s"
@@ -422,6 +424,7 @@ class ToolkitctlTests(unittest.TestCase):
             self.assertTrue(any("--standby" in c for c in g_calls))
             self.assertFalse(any("--raw-msg" in c for c in g_calls))
 
+            # TV does not acknowledge, but the ACTIVE_SOURCE broadcast still "succeeds".
             tx_output += "\n\tTx, Not Acknowledged (4), Max Retries"
             with mock.patch.object(mod_g, "cecd_available", return_value=False), \
                  mock.patch.object(mod_g, "run", side_effect=fake_g), \

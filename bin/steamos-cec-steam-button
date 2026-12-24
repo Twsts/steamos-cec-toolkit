@@ -479,8 +479,9 @@ def raw_wake(has_cecd: bool = True) -> bool:
         else:
             any_ok = True
         time.sleep(0.25)
-    if raw_active_source(has_cecd):
-        any_ok = True
+    # Broadcasts are never acknowledged, so ACTIVE_SOURCE says nothing about
+    # whether the TV was reached.
+    raw_active_source(has_cecd)
     return any_ok
 
 

@@ -1070,7 +1070,9 @@ def wake_tv() -> dict[str, Any]:
     has_cecd = cecd_available()
     raw_results = raw_wake(config, has_cecd)
     if not has_cecd:
-        ok = any(raw_result["ok"] for raw_result in raw_results)
+        # Skip the ACTIVE_SOURCE broadcast: it is never acknowledged, so it
+        # doesn't prove the TV was reached.
+        ok = any(raw_result["ok"] for raw_result in raw_results[:2])
         returncode = 0 if ok else (raw_results[-1]["returncode"] if raw_results else 1)
         payload = status()
         payload["action"] = {
