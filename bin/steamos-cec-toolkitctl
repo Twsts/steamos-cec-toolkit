@@ -49,6 +49,34 @@ CEC_SERVICE_OVERRIDE_CONTENT = """[Service]
 ExecStart=
 ExecStart=%h/.local/bin/steamos-cec-external-volume
 """
+GENERIC_EXTVOL_SOCKET_UNIT = (
+    Path.home() / ".config/systemd/user/steamos-cec-external-volume.socket"
+)
+GENERIC_EXTVOL_SERVICE_UNIT = (
+    Path.home() / ".config/systemd/user/steamos-cec-external-volume.service"
+)
+GENERIC_EXTVOL_SOCKET_CONTENT = """[Unit]
+Description=SteamOS CEC Toolkit PipeWire ExternalVolume socket
+
+[Socket]
+ListenStream=%t/steamos-cec-toolkit/org.pipewire.ExternalVolume
+SocketMode=0660
+DirectoryMode=0755
+
+[Install]
+WantedBy=sockets.target
+"""
+GENERIC_EXTVOL_SERVICE_CONTENT = """[Unit]
+Description=SteamOS CEC Toolkit PipeWire ExternalVolume service
+Requires=steamos-cec-external-volume.socket
+After=steamos-cec-external-volume.socket
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/steamos-cec-external-volume
+Restart=on-failure
+RestartSec=2
+"""
 WIREPLUMBER_CONFIG_TEMPLATE = """# SteamOS CEC Toolkit: enable PipeWire ExternalVolume for HDMI CEC.
 
 context.properties = {
@@ -67,7 +95,7 @@ monitor.alsa.rules = [
         device.description = "HDMI / DisplayPort"
         api.acp.disable-pro-audio = true
         device.routes.default-sink-volume = 1.0
-        api.alsa.external-volume-control = "unix:/run/user/1000/cec-audio-control/org.pipewire.ExternalVolume"
+        api.alsa.external-volume-control = "unix:@EXTERNAL_VOLUME_SOCKET@"
         steamos.supports-hdmi-cec = true
       }
     }
@@ -210,6 +238,52 @@ def write_user_config(updates: dict[str, str]) -> None:
         if key in current:
             lines.append(f"{key}={shlex.quote(current[key])}\n")
     USER_CONFIG_FILE.write_text("".join(lines), encoding="utf-8")
+
+
+def is_steamos() -> bool:
+    os_release = Path(os.environ.get("STEAMOS_CEC_OS_RELEASE", "/etc/os-release"))
+    try:
+        for raw_line in os_release.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or not line.startswith("ID="):
+                continue
+            return line.split("=", 1)[1].strip().strip('"').strip("'").lower() == "steamos"
+    except OSError:
+        return False
+    return False
+
+
+def cecd_available() -> bool:
+    return (
+        systemctl_user("cat", "cecd.service")["ok"]
+        or run(["busctl", "--user", "status", "com.steampowered.CecDaemon1"], timeout=5)["ok"]
+    )
+
+
+def uses_steamos_external_volume() -> bool:
+    if is_steamos():
+        return True
+    if CEC_SERVICE_OVERRIDE.exists():
+        return True
+    if GENERIC_EXTVOL_SOCKET_UNIT.exists() or GENERIC_EXTVOL_SERVICE_UNIT.exists():
+        return False
+    return systemctl_user("cat", "cec-audio-control.socket")["ok"]
+
+
+def external_volume_socket_path() -> str:
+    if uses_steamos_external_volume():
+        return f"/run/user/{os.getuid()}/cec-audio-control/org.pipewire.ExternalVolume"
+    return f"/run/user/{os.getuid()}/steamos-cec-toolkit/org.pipewire.ExternalVolume"
+
+
+def sudoers_rule_available() -> bool:
+    # /etc/sudoers.d is only readable by root on some distributions.
+    try:
+        if SUDOERS_FILE.exists():
+            return True
+    except OSError:
+        pass
+    return run(["sudo", "-n", "-l", str(ROOT_HELPER), "up"], timeout=5)["ok"]
 
 
 def service_state(unit: str) -> dict[str, Any]:
@@ -426,9 +500,51 @@ def discover_audio() -> dict[str, Any]:
         }
 
     cards: list[dict[str, str]] = []
+    route_only_cards: list[dict[str, str]] = []
+    seen_card_names: set[str] = set()
     routes: list[str] = []
     route_pattern = re.compile(r"hdmi-output-\d+")
-    for item in objects if isinstance(objects, list) else []:
+    hdmi_card_names: set[str] = set()
+    items = objects if isinstance(objects, list) else []
+
+    for item in items:
+        props = object_props(item)
+        values = [str(value) for value in props.values() if isinstance(value, (str, int, float))]
+        parent = str(props.get("device.name", ""))
+        for value in values:
+            for route in route_pattern.findall(value):
+                if route not in routes:
+                    routes.append(route)
+                if parent.startswith("alsa_card."):
+                    hdmi_card_names.add(parent)
+                match = re.search(r"alsa_card\.[A-Za-z0-9_.\-]+", value)
+                if match:
+                    hdmi_card_names.add(match.group(0))
+        if route_pattern.search(" ".join(values)):
+            for value in values:
+                match = re.search(r"alsa_card\.[A-Za-z0-9_.\-]+", value)
+                if match:
+                    hdmi_card_names.add(match.group(0))
+
+    for item in items:
+        props = object_props(item)
+        parent = str(props.get("device.name", ""))
+        info = item.get("info", {})
+        params = info.get("params", {}) if isinstance(info, dict) else {}
+        if not isinstance(params, dict):
+            continue
+        for param_key in ("Route", "EnumRoute"):
+            for route_entry in params.get(param_key, []) or []:
+                if not isinstance(route_entry, dict):
+                    continue
+                route_name = str(route_entry.get("name", ""))
+                if route_pattern.fullmatch(route_name):
+                    if route_name not in routes:
+                        routes.append(route_name)
+                    if parent.startswith("alsa_card."):
+                        hdmi_card_names.add(parent)
+
+    for item in items:
         props = object_props(item)
         values = [str(value) for value in props.values() if isinstance(value, (str, int, float))]
         text = " ".join(values).lower()
@@ -437,19 +553,24 @@ def discover_audio() -> dict[str, Any]:
         description = str(props.get("device.description", ""))
         media_class = str(props.get("media.class", ""))
 
-        for value in values:
-            for route in route_pattern.findall(value):
-                if route not in routes:
-                    routes.append(route)
-
         is_alsa_card = name.startswith("alsa_card.")
         is_audio_device = media_class in {"Audio/Device", ""} and is_alsa_card
         looks_hdmi = any(
             term in text
-            for term in ("hdmi", "displayport", "display port", "hda ati", "hda nvidia", "hda intel")
+            for term in (
+                "hdmi",
+                "displayport",
+                "display port",
+                "hda ati",
+                "hda amd",
+                "hda nvidia",
+                "hda intel",
+            )
         )
-        if is_audio_device and looks_hdmi:
-            cards.append(
+        if is_audio_device and (looks_hdmi or name in hdmi_card_names) and name not in seen_card_names:
+            seen_card_names.add(name)
+            # Cards recognised by name keep priority as the suggested default.
+            (cards if looks_hdmi else route_only_cards).append(
                 {
                     "name": name,
                     "nick": nick,
@@ -458,6 +579,7 @@ def discover_audio() -> dict[str, Any]:
                 }
             )
 
+    cards.extend(route_only_cards)
     if not routes:
         routes = [fallback["EXTERNAL_VOLUME_ROUTE"]]
 
@@ -650,8 +772,17 @@ def steam_hid_fallback_devices() -> list[dict[str, str]]:
 
 
 def external_volume_state() -> dict[str, Any]:
-    service = service_state("cec-audio-control.service")
-    socket = service_state("cec-audio-control.socket")
+    steamos_extvol = uses_steamos_external_volume()
+    if steamos_extvol:
+        service = service_state("cec-audio-control.service")
+        socket = service_state("cec-audio-control.socket")
+        override_exists = CEC_SERVICE_OVERRIDE.exists()
+    else:
+        service = service_state("steamos-cec-external-volume.service")
+        socket = service_state("steamos-cec-external-volume.socket")
+        override_exists = (
+            GENERIC_EXTVOL_SOCKET_UNIT.exists() and GENERIC_EXTVOL_SERVICE_UNIT.exists()
+        )
     config_exists = WIREPLUMBER_CONFIG.exists() or any(
         path.exists() for path in WIREPLUMBER_CONFIG_ALIASES
     )
@@ -659,15 +790,15 @@ def external_volume_state() -> dict[str, Any]:
         [
             "varlinkctl",
             "call",
-            "unix:/run/user/1000/cec-audio-control/org.pipewire.ExternalVolume",
+            f"unix:{external_volume_socket_path()}",
             "org.pipewire.ExternalVolume.GetCapabilities",
             '{"device":""}',
         ]
     )
     return {
         "config_exists": config_exists,
-        "override_exists": CEC_SERVICE_OVERRIDE.exists(),
-        "enabled": config_exists and CEC_SERVICE_OVERRIDE.exists(),
+        "override_exists": override_exists,
+        "enabled": config_exists and override_exists,
         "service": service,
         "socket": socket,
         "capabilities_ok": capabilities["ok"]
@@ -717,7 +848,7 @@ def status() -> dict[str, Any]:
         "cec_permissions_helper_exists": CEC_PERMISSIONS_HELPER.exists(),
         "resume_wake_helper_exists": RESUME_WAKE_HELPER.exists(),
         "resume_wake_unit_exists": RESUME_WAKE_UNIT.exists(),
-        "sudoers_exists": SUDOERS_FILE.exists(),
+        "sudoers_exists": sudoers_rule_available(),
         "cec_device": cec_device_state(config),
         "external_volume_script_exists": EXTERNAL_VOLUME_SCRIPT.exists(),
         "volume_script_exists": VOLUME_SCRIPT.exists(),
@@ -820,7 +951,21 @@ def set_config(updates: dict[str, str]) -> dict[str, Any]:
 
 def physical_address_payload(config: dict[str, str]) -> str:
     physical = config.get("CEC_PHYSICAL_ADDRESS", "")
-    if not physical:
+    if not valid_physical_address(physical):
+        cec_device = config.get("CEC_DEVICE", "/dev/cec0")
+        live = run(["cec-ctl", "-d", cec_device, "-s", "--physical-address"], timeout=5)
+        if live["ok"] and valid_physical_address(live["stdout"]):
+            physical = live["stdout"]
+        else:
+            info = run(["cec-ctl", "-d", cec_device], timeout=5)
+            if info["ok"]:
+                for line in info["stdout"].splitlines():
+                    if "Physical Address" in line and ":" in line:
+                        candidate = line.split(":", 1)[1].strip()
+                        if valid_physical_address(candidate):
+                            physical = candidate
+                            break
+    if not valid_physical_address(physical):
         return ""
     try:
         parts = [int(part, 16) for part in physical.split(".")]
@@ -847,7 +992,20 @@ def current_playback_logical_address(config: dict[str, str]) -> str:
     return fallback
 
 
-def raw_wake(config: dict[str, str]) -> list[dict[str, Any]]:
+def transmit(command: list[str]) -> dict[str, Any]:
+    # cec-ctl exits 0 even if nothing was sent or the message was not
+    # acknowledged. A completed transmit prints a sequence number.
+    result = run(command, timeout=8)
+    output = result["stdout"]
+    if result["ok"] and (
+        "Sequence:" not in output
+        or any(marker in output for marker in ("Not Acknowledged", "Max Retries", "Aborted", "Error"))
+    ):
+        result = {**result, "ok": False, "returncode": 1}
+    return result
+
+
+def raw_wake(config: dict[str, str], has_cecd: bool = True) -> list[dict[str, Any]]:
     cec_device = config.get("CEC_DEVICE", "/dev/cec0")
     playback = current_playback_logical_address(config)
     tv = config.get("TV_LOGICAL_ADDRESS", "0")
@@ -870,6 +1028,10 @@ def raw_wake(config: dict[str, str]) -> list[dict[str, Any]]:
             "--custom-command",
             f"cmd=0x82,payload={active_source_payload}",
         ])
+    if not has_cecd:
+        # --raw-msg needs root. Without cecd to do the real work, send regular
+        # messages from the adapter's own logical address instead.
+        return [transmit([arg for arg in command if arg != "--raw-msg"]) for command in commands]
     results: list[dict[str, Any]] = []
     for command in commands:
         results.append(run(command, timeout=8))
@@ -884,7 +1046,8 @@ def repair_cec_permissions() -> dict[str, Any]:
         return payload
 
     result = run(["sudo", "-n", str(CEC_PERMISSIONS_HELPER)], timeout=15)
-    systemctl_user("restart", "cecd.service")
+    if systemctl_user("cat", "cecd.service")["ok"]:
+        systemctl_user("restart", "cecd.service")
     payload = status()
     payload["action"] = result
     if not result["ok"]:
@@ -904,7 +1067,21 @@ def test_volume(action: str) -> dict[str, Any]:
 
 def wake_tv() -> dict[str, Any]:
     config = read_config()
-    raw_results = raw_wake(config)
+    has_cecd = cecd_available()
+    raw_results = raw_wake(config, has_cecd)
+    if not has_cecd:
+        # Skip the ACTIVE_SOURCE broadcast: it is never acknowledged, so it
+        # doesn't prove the TV was reached.
+        ok = any(raw_result["ok"] for raw_result in raw_results[:2])
+        returncode = 0 if ok else (raw_results[-1]["returncode"] if raw_results else 1)
+        payload = status()
+        payload["action"] = {
+            "ok": ok,
+            "returncode": returncode,
+            "stdout": "\n".join(raw_result["stdout"] for raw_result in raw_results if raw_result["stdout"]),
+        }
+        return payload
+
     result = run(
         [
             "busctl",
@@ -929,6 +1106,21 @@ def wake_tv() -> dict[str, Any]:
 
 
 def standby_tv() -> dict[str, Any]:
+    if not cecd_available():
+        config = read_config()
+        result = transmit([
+            "cec-ctl",
+            "-d",
+            config.get("CEC_DEVICE", "/dev/cec0"),
+            "-s",
+            "--to",
+            config.get("TV_LOGICAL_ADDRESS", "0"),
+            "--standby",
+        ])
+        payload = status()
+        payload["action"] = result
+        return payload
+
     result = run(
         [
             "busctl",
@@ -948,8 +1140,12 @@ def standby_tv() -> dict[str, Any]:
 
 
 def restart_external_volume() -> dict[str, Any]:
-    systemctl_user("stop", "cec-audio-control.service")
-    systemctl_user("start", "cec-audio-control.socket")
+    if uses_steamos_external_volume():
+        systemctl_user("stop", "cec-audio-control.service")
+        systemctl_user("start", "cec-audio-control.socket")
+    else:
+        systemctl_user("stop", "steamos-cec-external-volume.service")
+        systemctl_user("start", "steamos-cec-external-volume.socket")
     systemctl_user("restart", "wireplumber.service")
     return status()
 
@@ -977,16 +1173,25 @@ def write_external_volume_files() -> None:
     wireplumber_config = (
         WIREPLUMBER_CONFIG_TEMPLATE
         .replace("@HDMI_ALSA_CARD_NAME@", hdmi_alsa_card_name)
+        .replace("@EXTERNAL_VOLUME_SOCKET@", external_volume_socket_path())
     )
     WIREPLUMBER_CONFIG.parent.mkdir(parents=True, exist_ok=True)
     WIREPLUMBER_CONFIG.write_text(wireplumber_config, encoding="utf-8")
 
-    CEC_SERVICE_OVERRIDE.parent.mkdir(parents=True, exist_ok=True)
-    CEC_SERVICE_OVERRIDE.write_text(CEC_SERVICE_OVERRIDE_CONTENT, encoding="utf-8")
+    if uses_steamos_external_volume():
+        CEC_SERVICE_OVERRIDE.parent.mkdir(parents=True, exist_ok=True)
+        CEC_SERVICE_OVERRIDE.write_text(CEC_SERVICE_OVERRIDE_CONTENT, encoding="utf-8")
+    else:
+        GENERIC_EXTVOL_SOCKET_UNIT.parent.mkdir(parents=True, exist_ok=True)
+        GENERIC_EXTVOL_SOCKET_UNIT.write_text(GENERIC_EXTVOL_SOCKET_CONTENT, encoding="utf-8")
+        GENERIC_EXTVOL_SERVICE_UNIT.write_text(GENERIC_EXTVOL_SERVICE_CONTENT, encoding="utf-8")
 
 
 def remove_external_volume_files() -> None:
-    for path in (WIREPLUMBER_CONFIG, *WIREPLUMBER_CONFIG_ALIASES, CEC_SERVICE_OVERRIDE):
+    paths = [WIREPLUMBER_CONFIG, *WIREPLUMBER_CONFIG_ALIASES]
+    if uses_steamos_external_volume():
+        paths.append(CEC_SERVICE_OVERRIDE)
+    for path in paths:
         try:
             path.unlink()
         except FileNotFoundError:
@@ -994,21 +1199,33 @@ def remove_external_volume_files() -> None:
 
 
 def set_external_volume(enabled: bool) -> dict[str, Any]:
+    steamos_extvol = uses_steamos_external_volume()
     if enabled:
         discover_audio()
         write_external_volume_files()
         systemctl_user("daemon-reload")
-        systemctl_user("stop", "cec-audio-control.service")
-        systemctl_user("start", "cec-audio-control.socket")
+        if steamos_extvol:
+            systemctl_user("stop", "cec-audio-control.service")
+            systemctl_user("start", "cec-audio-control.socket")
+        else:
+            systemctl_user("stop", "steamos-cec-external-volume.service")
+            systemctl_user("enable", "--now", "steamos-cec-external-volume.socket")
         systemctl_user("restart", "pipewire.service")
         systemctl_user("restart", "pipewire-pulse.service")
         systemctl_user("restart", "wireplumber.service")
-        systemctl_user("start", "cec-audio-control.socket")
+        if steamos_extvol:
+            systemctl_user("start", "cec-audio-control.socket")
+        else:
+            systemctl_user("start", "steamos-cec-external-volume.socket")
     else:
         remove_external_volume_files()
         systemctl_user("daemon-reload")
-        systemctl_user("stop", "cec-audio-control.service")
-        systemctl_user("stop", "cec-audio-control.socket")
+        if steamos_extvol:
+            systemctl_user("stop", "cec-audio-control.service")
+            systemctl_user("stop", "cec-audio-control.socket")
+        else:
+            systemctl_user("stop", "steamos-cec-external-volume.service")
+            systemctl_user("disable", "--now", "steamos-cec-external-volume.socket")
         systemctl_user("restart", "wireplumber.service")
         systemctl_user("restart", "pipewire.service")
         systemctl_user("restart", "pipewire-pulse.service")

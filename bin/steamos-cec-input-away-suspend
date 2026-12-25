@@ -6,9 +6,30 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import sys
 import time
+from pathlib import Path
 
-from dbus_next.aio import MessageBus
+try:
+    from dbus_next.aio import MessageBus
+except ImportError:
+    MessageBus = None
+
+_SCRIPT_DIR = Path(__file__).resolve().parent
+for _candidate in (
+    _SCRIPT_DIR.parent / "lib",
+    _SCRIPT_DIR.parent / "share" / "steamos-cec-toolkit",
+    Path.home() / ".local" / "share" / "steamos-cec-toolkit",
+):
+    if _candidate.is_dir() and str(_candidate) not in sys.path:
+        sys.path.append(str(_candidate))
+
+from steamos_cec_monitor import (
+    active_source_from_frame,
+    raw_monitor_frames,
+    resolve_user_home,
+    select_cec_backend,
+)
 
 
 BUS_NAME = "com.steampowered.CecDaemon1"
@@ -40,7 +61,7 @@ def read_config(path: str = DEFAULT_CONFIG) -> dict[str, str]:
 
 CONFIG = read_config(os.environ.get("STEAMOS_CEC_CONFIG", DEFAULT_CONFIG))
 STEAMOS_CEC_USER = CONFIG.get("STEAMOS_CEC_USER", "deck")
-USER_CONFIG = f"/home/{STEAMOS_CEC_USER}/.config/steamos-cec-toolkit/config.conf"
+USER_CONFIG = f"{resolve_user_home(STEAMOS_CEC_USER)}/.config/steamos-cec-toolkit/config.conf"
 CONFIG.update(read_config(USER_CONFIG))
 INPUT_INACTIVE_SUSPEND_MARKER = os.path.join(
     os.environ.get("XDG_RUNTIME_DIR", f"/run/user/{os.getuid()}"),
@@ -55,6 +76,8 @@ INPUT_INACTIVE_SUSPEND_DELAY_SECONDS = max(
         )
     )),
 )
+CEC_DEVICE = CONFIG.get("CEC_DEVICE", "/dev/cec0")
+CEC_PHYSICAL_ADDRESS = CONFIG.get("CEC_PHYSICAL_ADDRESS", "")
 
 
 def local_suspend_in_progress() -> bool:
@@ -121,7 +144,18 @@ def cancel_suspend(state: dict[str, object]) -> None:
     state["task"] = None
 
 
-async def main() -> None:
+def apply_active(state: dict[str, object], active: bool) -> None:
+    previous = bool(state.get("active"))
+    state["active"] = active
+    LOG.info("CEC Active changed: %s -> %s", previous, active)
+
+    if previous and not active:
+        schedule_suspend(state)
+    elif active:
+        cancel_suspend(state)
+
+
+async def monitor_cecd() -> None:
     bus = await MessageBus().connect()
     introspection = await bus.introspect(BUS_NAME, DEVICE_PATH)
     proxy = bus.get_proxy_object(BUS_NAME, DEVICE_PATH, introspection)
@@ -137,15 +171,7 @@ async def main() -> None:
         if interface_name != DEVICE_INTERFACE or "Active" not in changed:
             return
 
-        active = bool(changed["Active"].value)
-        previous = bool(state.get("active"))
-        state["active"] = active
-        LOG.info("CEC Active changed: %s -> %s", previous, active)
-
-        if previous and not active:
-            schedule_suspend(state)
-        elif active:
-            cancel_suspend(state)
+        apply_active(state, bool(changed["Active"].value))
 
     properties.on_properties_changed(properties_changed)
     LOG.info(
@@ -154,6 +180,26 @@ async def main() -> None:
         INPUT_INACTIVE_SUSPEND_DELAY_SECONDS,
     )
     await asyncio.get_running_loop().create_future()
+
+
+async def monitor_raw() -> None:
+    # Start as active so startup never suspends before source traffic is seen.
+    state: dict[str, object] = {"active": True, "task": None}
+    async for frame, own_la, own_physical in raw_monitor_frames(
+        CEC_DEVICE, LOG, CEC_PHYSICAL_ADDRESS
+    ):
+        active = active_source_from_frame(frame, own_physical, own_la)
+        if active is None or active == state["active"]:
+            continue
+        apply_active(state, active)
+
+
+async def main() -> None:
+    backend = await select_cec_backend(MessageBus is not None)
+    if backend == "cecd":
+        await monitor_cecd()
+        return
+    await monitor_raw()
 
 
 if __name__ == "__main__":

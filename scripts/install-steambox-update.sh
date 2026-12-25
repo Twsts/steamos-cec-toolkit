@@ -55,6 +55,11 @@ if src="$(source_file "VERSION")"; then
     "$DECK_HOME/.local/share/steamos-cec-toolkit/VERSION"
 fi
 
+if src="$(source_file "lib/steamos_cec_monitor.py")"; then
+  install -o "$DECK_USER" -g "$DECK_USER" -m 0644 "$src" \
+    "$DECK_HOME/.local/share/steamos-cec-toolkit/steamos_cec_monitor.py"
+fi
+
 for user_script in \
   steamos-cec-volume \
   steamos-cec-toolkitctl \

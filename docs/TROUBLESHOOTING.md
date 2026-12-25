@@ -295,3 +295,46 @@ varlinkctl introspect \
 Note: on current SteamOS builds, introspection says `GetCapabilities -> ()`,
 but the real service returns a capabilities object. The shim intentionally
 matches the real behavior.
+
+## Non-SteamOS Diagnostics
+
+On distributions other than SteamOS:
+
+- Check the generic ExternalVolume socket and service:
+
+```bash
+systemctl --user status steamos-cec-external-volume.socket steamos-cec-external-volume.service --no-pager
+varlinkctl call \
+  "unix:/run/user/$(id -u)/steamos-cec-toolkit/org.pipewire.ExternalVolume" \
+  org.pipewire.ExternalVolume.GetCapabilities \
+  '{"device":""}'
+```
+
+- Check adapter configuration (not installed on SteamOS):
+
+```bash
+systemctl status steamos-cec-adapter-config.service --no-pager
+journalctl -b -u steamos-cec-adapter-config.service --no-pager
+```
+
+  If the TV shows the wrong input name, set `CEC_OSD_NAME` (max 14 characters)
+  in `/etc/steamos-cec-toolkit.conf` and restart
+  `steamos-cec-adapter-config.service`.
+
+  If the log says the adapter does not report its display output, set
+  `CEC_EDID_CONNECTOR` in the same file to the TV's output, for example
+  `card1-HDMI-A-1`, and restart the service. The log lists the connected outputs.
+
+- If `dbus_next` or `cecd` is unavailable, `steamos-cec-tv-standby-suspend`,
+  `steamos-cec-input-away-suspend`, and `steamos-cec-gamescope-recovery` use
+  `sudo -n /var/lib/steamos-cec-toolkit/steamos-cec-debug-monitor continuous`.
+  Test access to the adapter and sudoers rule with:
+
+```bash
+~/.local/bin/steamos-cec-toolkitctl debug-cec 3
+```
+
+- If `GAMESCOPE_CONNECTOR_STATUS` (for example `/sys/class/drm/card0-DP-1/status`)
+  does not exist because the GPU enumerated on a different card number,
+  Gamescope recovery automatically falls back to a matching connector name on
+  another card (such as `card1-DP-1/status`), if exactly one other card has it.

@@ -147,6 +147,62 @@ Controller wake from suspend has been tested on the reference setup with:
 Other adapters and controllers may work, but you should verify the CEC topology
 and whether the controller exposes a normal gamepad Home/Guide input event.
 
+## Other Linux Distributions
+
+SteamOS remains the maintainer's reference platform. Support for other systemd +
+PipeWire/WirePlumber Linux distributions (such as CachyOS, Arch, Fedora,
+Bazzite, and Debian/Ubuntu) is community-supported.
+
+Testing status: the test suite passes in Ubuntu, Fedora, and Arch Linux
+containers, and the wake, standby, volume, and monitoring paths were checked
+there against the kernel's virtual CEC driver (`vivid`). It has **not** been
+tested with a real TV and adapter on these distributions yet.
+
+### Prerequisites
+
+Install `v4l-utils` (which provides `cec-ctl`). The installer prints the command
+for your distribution if `cec-ctl` is missing and never installs packages
+automatically:
+
+- Arch / CachyOS / Manjaro / EndeavourOS: `sudo pacman -S v4l-utils`
+- Fedora: `sudo dnf install v4l-utils`
+- rpm-ostree systems (Bazzite, Silverblue, Kinoite): `sudo rpm-ostree install v4l-utils`
+- Debian / Ubuntu: `sudo apt install v4l-utils`
+
+### What Works and What Differs
+
+- Platform detection (`lib/platform.sh`) treats only `ID=steamos` as SteamOS
+  (ignoring `ID_LIKE`, since SteamOS sets `ID_LIKE=arch`). Unknown distributions
+  take the generic path.
+- When Valve's `cecd` (`com.steampowered.CecDaemon1` / `cecd.service`) is
+  absent, wake, boot wake, resume wake, controller wake, and standby use raw
+  `cec-ctl`, and the monitoring services fall back to raw `cec-ctl` monitoring
+  even if `dbus_next` is not installed.
+- On generic systems, `steamos-cec-adapter-config.service` and
+  `99-steamos-cec-adapter-config.rules` configure the adapter's logical address,
+  OSD name (default `Linux`, configurable via `CEC_OSD_NAME`, max 14 chars), and
+  EDID physical address when required by the driver. It exits without changes if
+  `cecd` is running.
+- USB CEC adapters such as Pulse-Eight don't report which display output they are
+  connected to. Without `cecd`, set `CEC_EDID_CONNECTOR` (for example
+  `card1-HDMI-A-1`) in `/etc/steamos-cec-toolkit.conf`. The toolkit does not
+  guess. DisplayPort adapters with CEC support don't need this.
+- On generic systems, ExternalVolume installs its own socket-activated units
+  (`steamos-cec-external-volume.socket` / `.service`) at
+  `%t/steamos-cec-toolkit/org.pipewire.ExternalVolume` instead of overriding
+  SteamOS's `cec-audio-control.{socket,service}`. Note that
+  `api.alsa.external-volume-control` and `steamos.supports-hdmi-cec` are
+  SteamOS PipeWire/WirePlumber/Steam integrations; stock WirePlumber outside
+  SteamOS may ignore them.
+- `/etc/atomic-update.conf.d/steamos-cec-toolkit.conf` is installed only on
+  SteamOS.
+- Missing optional components (`cecd`, `gamescope`, Decky, `dbus_next`,
+  `setfacl`, `varlinkctl`) emit warnings instead of failing the install.
+- Audio discovery matches cards owning an `hdmi-output-*` route in addition to
+  name heuristics, and Gamescope recovery falls back across DRM card numbers
+  if the configured `GAMESCOPE_CONNECTOR_STATUS` path does not exist and exactly
+  one other card has that connector.
+
 ## What It Installs
 
 User files:

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import logging
 import os
+import pwd
 import re
 import subprocess
 import time
@@ -36,9 +37,22 @@ def read_config(path: str = DEFAULT_CONFIG) -> dict[str, str]:
     return config
 
 
+def resolve_user_home(username: str) -> str:
+    env_home = os.environ.get("HOME", "")
+    try:
+        entry = pwd.getpwnam(username)
+    except KeyError:
+        if env_home and os.getuid() != 0:
+            return env_home
+        return f"/home/{username}"
+    if os.getuid() == entry.pw_uid and env_home:
+        return env_home
+    return entry.pw_dir
+
+
 SYSTEM_CONFIG = read_config(os.environ.get("STEAMOS_CEC_CONFIG", DEFAULT_CONFIG))
 STEAMOS_CEC_USER = SYSTEM_CONFIG.get("STEAMOS_CEC_USER", "deck")
-USER_CONFIG = f"/home/{STEAMOS_CEC_USER}/.config/steamos-cec-toolkit/config.conf"
+USER_CONFIG = f"{resolve_user_home(STEAMOS_CEC_USER)}/.config/steamos-cec-toolkit/config.conf"
 CONFIG = {**SYSTEM_CONFIG, **read_config(USER_CONFIG)}
 CEC_DEVICE = CONFIG.get("CEC_DEVICE", "/dev/cec0")
 TV_LOGICAL_ADDRESS = CONFIG.get("TV_LOGICAL_ADDRESS", "0")
@@ -58,15 +72,29 @@ def run_busctl(args: list[str], timeout: int = 8) -> subprocess.CompletedProcess
     )
 
 
-def raw_cec(command: list[str]) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["cec-ctl", "-d", CEC_DEVICE, "-s", "--raw-msg", *command],
+def transmit_failed(output: str) -> bool:
+    # cec-ctl exits 0 even if nothing was sent or the message was not
+    # acknowledged. A completed transmit prints a sequence number.
+    return "Sequence:" not in output or any(
+        marker in output for marker in ("Not Acknowledged", "Max Retries", "Aborted", "Error")
+    )
+
+
+def raw_cec(command: list[str], has_cecd: bool = True) -> subprocess.CompletedProcess[str]:
+    # --raw-msg needs root. Without cecd to do the real work, send regular
+    # messages from the adapter's own logical address instead.
+    raw_msg = ["--raw-msg"] if has_cecd else []
+    result = subprocess.run(
+        ["cec-ctl", "-d", CEC_DEVICE, "-s", *raw_msg, *command],
         text=True,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         timeout=8,
         check=False,
     )
+    if not has_cecd and result.returncode == 0 and transmit_failed(result.stdout):
+        result.returncode = 1
+    return result
 
 
 def cec_device_ready() -> bool:
@@ -129,7 +157,42 @@ def current_playback_logical_address() -> str:
     return fallback
 
 
+def valid_physical_address(value: str) -> bool:
+    return (
+        bool(re.fullmatch(r"[0-9a-fA-F]\.[0-9a-fA-F]\.[0-9a-fA-F]\.[0-9a-fA-F]", value))
+        and value.lower() != "f.f.f.f"
+    )
+
+
 def physical_address() -> str:
+    if valid_physical_address(CEC_PHYSICAL_ADDRESS):
+        return CEC_PHYSICAL_ADDRESS
+    if os.path.exists(CEC_DEVICE):
+        for args in (["-s", "--physical-address"], []):
+            try:
+                result = subprocess.run(
+                    ["cec-ctl", "-d", CEC_DEVICE, *args],
+                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    timeout=5,
+                    check=False,
+                )
+            except Exception:
+                continue
+            if result.returncode != 0:
+                continue
+            if args:
+                candidate = result.stdout.strip()
+                if valid_physical_address(candidate):
+                    return candidate
+                continue
+            for line in result.stdout.splitlines():
+                if "Physical Address" in line and ":" in line:
+                    candidate = line.split(":", 1)[1].strip()
+                    if valid_physical_address(candidate):
+                        return candidate
+                    break
     return CEC_PHYSICAL_ADDRESS
 
 
@@ -143,13 +206,15 @@ def physical_address_payload() -> str | None:
         return None
     if len(parts) != 4 or any(part < 0 or part > 15 for part in parts):
         return None
+    if parts == [15, 15, 15, 15]:
+        return None
     return f"0x{(parts[0] << 4) | parts[1]:02x}:0x{(parts[2] << 4) | parts[3]:02x}"
 
 
-def raw_wake() -> None:
+def raw_wake(has_cecd: bool = True) -> bool:
     if not cec_device_ready():
         LOG.warning("CEC device %s is missing or not writable after waiting; cannot send raw wake", CEC_DEVICE)
-        return
+        return False
 
     playback_logical_address = current_playback_logical_address()
     if playback_logical_address != CEC_PLAYBACK_LOGICAL_ADDRESS:
@@ -175,11 +240,37 @@ def raw_wake() -> None:
     else:
         LOG.warning("CEC_PHYSICAL_ADDRESS is not configured; skipping ACTIVE_SOURCE")
 
+    any_ok = False
     for command in commands:
-        result = raw_cec(command)
+        result = raw_cec(command, has_cecd)
         if result.returncode != 0:
             LOG.warning("Raw CEC wake command failed: %s", result.stdout.strip())
+        elif "15" not in command:
+            # Broadcasts are never acknowledged, so they don't prove the TV
+            # was reached.
+            any_ok = True
         time.sleep(0.25)
+    return any_ok
+
+
+def cecd_available() -> bool:
+    for command in (
+        ["systemctl", "--user", "cat", "cecd.service"],
+        ["busctl", "--user", "status", CEC_BUS],
+    ):
+        try:
+            result = subprocess.run(
+                command,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0:
+            return True
+    return False
 
 
 def source_is_active() -> bool:
@@ -217,15 +308,25 @@ def main() -> int:
     if delay > 0:
         time.sleep(delay)
 
+    has_cecd = cecd_available()
+    if not has_cecd:
+        LOG.info("cecd is unavailable; using raw CEC wake/input activation")
+
     for attempt in range(1, attempts + 1):
-        if source_is_active():
+        if has_cecd and source_is_active():
             LOG.info("SteamOS HDMI-CEC source reports active before attempt %d; sending wake/input anyway", attempt)
-        raw_wake()
-        result = wake_source()
-        if result.returncode != 0:
-            LOG.warning("Boot wake attempt %d failed: %s", attempt, result.stdout.strip())
+        raw_ok = raw_wake(has_cecd)
+        if not has_cecd:
+            if raw_ok:
+                LOG.info("Sent boot wake/input activation attempt %d", attempt)
+            else:
+                LOG.warning("Boot wake attempt %d skipped or failed", attempt)
         else:
-            LOG.info("Sent boot wake/input activation attempt %d", attempt)
+            result = wake_source()
+            if result.returncode != 0:
+                LOG.warning("Boot wake attempt %d failed: %s", attempt, result.stdout.strip())
+            else:
+                LOG.info("Sent boot wake/input activation attempt %d", attempt)
 
         if attempt < attempts:
             time.sleep(retry_seconds)

@@ -113,3 +113,12 @@ GAMESCOPE_RECOVER_ON_TV_POWER_ON=1
 GAMESCOPE_RECOVER_ON_CEC_ACTIVATION=1
 GAMESCOPE_TV_POWER_POLL_SECONDS=3
 GAMESCOPE_TV_POWER_TIMEOUT_SECONDS=2
+
+# Adapter OSD name (max 14 characters) used by steamos-cec-adapter-config on
+# distributions without Valve's cecd.
+#CEC_OSD_NAME=Linux
+
+# Display output the TV is connected to, for example card1-HDMI-A-1 or HDMI-A-1.
+# Only needed without cecd and only for USB CEC adapters such as Pulse-Eight,
+# which can't report it themselves. List outputs with: ls /sys/class/drm
+#CEC_EDID_CONNECTOR=
