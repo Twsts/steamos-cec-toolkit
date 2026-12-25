@@ -233,6 +233,12 @@ class GamescopeConnectorFallbackTests(unittest.TestCase):
             # Missing card0-DP-1 falls back to card1-DP-1.
             self.assertEqual(mod.resolve_connector_status_path(card0), card1)
 
+            # Two other cards with that connector: don't guess.
+            card2 = drm / "card2-DP-1" / "status"
+            card2.parent.mkdir(parents=True)
+            card2.write_text("connected\n", encoding="utf-8")
+            self.assertEqual(mod.resolve_connector_status_path(card0), card0)
+
             # Existing configured path is returned unchanged.
             card0.parent.mkdir(parents=True)
             card0.write_text("disconnected\n", encoding="utf-8")

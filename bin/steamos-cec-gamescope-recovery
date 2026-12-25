@@ -177,9 +177,14 @@ def resolve_connector_status_path(configured: Path | None = None) -> Path:
         match = re.match(r"^card\d+-(.+)$", target.parent.name)
         if match:
             suffix = match.group(1)
-            for candidate in sorted(target.parent.parent.glob(f"card*-{suffix}/status")):
-                if candidate.exists():
-                    return candidate
+            candidates = [
+                path
+                for path in target.parent.parent.glob(f"card*-{suffix}/status")
+                if re.fullmatch(rf"card\d+-{re.escape(suffix)}", path.parent.name)
+            ]
+            # With several GPUs the name alone doesn't say which output is meant.
+            if len(candidates) == 1:
+                return candidates[0]
     return target
 
 

@@ -183,6 +183,10 @@ automatically:
   OSD name (default `Linux`, configurable via `CEC_OSD_NAME`, max 14 chars), and
   EDID physical address when required by the driver. It exits without changes if
   `cecd` is running.
+- USB CEC adapters such as Pulse-Eight don't report which display output they are
+  connected to. Without `cecd`, set `CEC_EDID_CONNECTOR` (for example
+  `card1-HDMI-A-1`) in `/etc/steamos-cec-toolkit.conf`. The toolkit does not
+  guess. DisplayPort adapters with CEC support don't need this.
 - On generic systems, ExternalVolume installs its own socket-activated units
   (`steamos-cec-external-volume.socket` / `.service`) at
   `%t/steamos-cec-toolkit/org.pipewire.ExternalVolume` instead of overriding
@@ -196,7 +200,8 @@ automatically:
   `setfacl`, `varlinkctl`) emit warnings instead of failing the install.
 - Audio discovery matches cards owning an `hdmi-output-*` route in addition to
   name heuristics, and Gamescope recovery falls back across DRM card numbers
-  if the configured `GAMESCOPE_CONNECTOR_STATUS` path does not exist.
+  if the configured `GAMESCOPE_CONNECTOR_STATUS` path does not exist and exactly
+  one other card has that connector.
 
 ## What It Installs
 

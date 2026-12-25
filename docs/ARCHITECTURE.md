@@ -137,7 +137,10 @@ name / `cecd.service`) over distro checks.
   `CEC_OSD_NAME` (default `Linux`, max 14 characters), skips work if `cecd` is
   running, configures kernel-managed adapters once and exits, and runs
   `cec-ctl --phys-addr-from-edid-poll` only when the adapter advertises
-  `Physical Address` in its `Capabilities:` block.
+  `Physical Address` in its `Capabilities:` block. Those are adapters without a
+  GPU connector (mainly USB), so the EDID source must be named explicitly with
+  `CEC_EDID_CONNECTOR`; a missing, disconnected, or ambiguous connector is
+  reported and never replaced by another output.
 - **Raw monitoring fallback**: `lib/steamos_cec_monitor.py` provides backend
   selection and a shared stateful parser for
   `cec-ctl --monitor-all --show-raw --wall-clock` via

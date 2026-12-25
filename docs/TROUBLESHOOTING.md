@@ -321,6 +321,10 @@ journalctl -b -u steamos-cec-adapter-config.service --no-pager
   in `/etc/steamos-cec-toolkit.conf` and restart
   `steamos-cec-adapter-config.service`.
 
+  If the log says the adapter does not report its display output, set
+  `CEC_EDID_CONNECTOR` in the same file to the TV's output, for example
+  `card1-HDMI-A-1`, and restart the service. The log lists the connected outputs.
+
 - If `dbus_next` or `cecd` is unavailable, `steamos-cec-tv-standby-suspend`,
   `steamos-cec-input-away-suspend`, and `steamos-cec-gamescope-recovery` use
   `sudo -n /var/lib/steamos-cec-toolkit/steamos-cec-debug-monitor continuous`.
@@ -333,4 +337,4 @@ journalctl -b -u steamos-cec-adapter-config.service --no-pager
 - If `GAMESCOPE_CONNECTOR_STATUS` (for example `/sys/class/drm/card0-DP-1/status`)
   does not exist because the GPU enumerated on a different card number,
   Gamescope recovery automatically falls back to a matching connector name on
-  another card (such as `card1-DP-1/status`).
+  another card (such as `card1-DP-1/status`), if exactly one other card has it.

@@ -430,11 +430,31 @@ usb_info='Driver Info:
 
 adapter_needs_edid "$usb_info" || { echo "FAIL: pulse8 info should need EDID" >&2; exit 1; }
 
-mkdir -p "$tmp/drm/card1-DP-1"
-echo "connected" > "$tmp/drm/card1-DP-1/status"
-echo "edid-bytes" > "$tmp/drm/card1-DP-1/edid"
-found="$(STEAMOS_CEC_DRM_DIR="$tmp/drm" find_edid_connector "$tmp/drm/card0-DP-1/status")"
-[[ "$found" == "$tmp/drm/card1-DP-1" ]] || { echo "FAIL: find_edid_connector got '$found'" >&2; exit 1; }
+drm="$tmp/drm"
+export STEAMOS_CEC_DRM_DIR="$drm"
+output() { mkdir -p "$drm/$1"; echo "$2" > "$drm/$1/status"; echo "edid" > "$drm/$1/edid"; }
+expect() {
+  local want_rc="$1" want="$2" name="$3" got rc=0
+  got="$(find_edid_connector "$name" 2>/dev/null)" || rc=$?
+  [[ "$rc" == "$want_rc" && "$got" == "$want" ]] || { echo "FAIL: connector '$name': rc=$rc '$got'" >&2; exit 1; }
+}
+output card0-DP-1 connected      # desktop monitor
+output card1-HDMI-A-1 connected  # TV
+output card1-eDP-1 connected
+expect 0 "$drm/card1-HDMI-A-1" card1-HDMI-A-1
+expect 0 "$drm/card1-HDMI-A-1" HDMI-A-1
+# Never fall back to the monitor when the TV's output is off, gone, or misnamed.
+output card1-HDMI-A-1 disconnected
+expect 1 "" card1-HDMI-A-1
+expect 1 "" HDMI-A-1
+expect 1 "" card0-HDMI-A-1
+expect 1 "" HDMI-A-9
+# Same name on two GPUs is ambiguous unless the card is given.
+output card1-DP-1 connected
+expect 2 "" DP-1
+expect 0 "$drm/card1-DP-1" card1-DP-1
+expect 2 "" ../../etc
+expect 2 "" ""
 EOF
 
 # adapter-config exits 0 when cecd is running without calling cec-ctl
