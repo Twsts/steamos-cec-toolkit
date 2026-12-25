@@ -1,6 +1,29 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# The user config is writable without root and this helper runs as root: read
+# known settings from it, never source it.
+load_user_config() {
+  local line key value
+  [[ -r "$1" ]] || return 0
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" =~ ^[[:space:]]*([A-Z][A-Z0-9_]*)=(.*)$ ]] || continue
+    key="${BASH_REMATCH[1]}"
+    value="${BASH_REMATCH[2]}"
+    if [[ "$value" =~ ^\"([^\"]*)\" || "$value" =~ ^\'([^\']*)\' ]]; then
+      value="${BASH_REMATCH[1]}"
+    else
+      value="${value%%[[:space:]]*}"
+    fi
+    case "$key" in
+      CEC_*|TV_*|REMOTE_PLAY_*) ;;
+      *) continue ;;
+    esac
+    [[ "$value" =~ ^[A-Za-z0-9_./:,+()|\ -]*$ ]] || continue
+    printf -v "$key" '%s' "$value"
+  done < "$1"
+}
+
 CONFIG_FILE="${STEAMOS_CEC_CONFIG:-/etc/steamos-cec-toolkit.conf}"
 if [[ -r "$CONFIG_FILE" ]]; then
   # shellcheck disable=SC1090
@@ -9,10 +32,7 @@ fi
 
 STEAMOS_CEC_USER="${STEAMOS_CEC_USER:-deck}"
 USER_CONFIG="/home/$STEAMOS_CEC_USER/.config/steamos-cec-toolkit/config.conf"
-if [[ -r "$USER_CONFIG" ]]; then
-  # shellcheck disable=SC1090
-  source "$USER_CONFIG"
-fi
+load_user_config "$USER_CONFIG"
 
 CEC_DEVICE="${CEC_DEVICE:-/dev/cec0}"
 CEC_VOLUME_INITIATOR="${CEC_VOLUME_INITIATOR:-}"
